@@ -9,6 +9,7 @@ changed here without the owner pressing Apply, which scales every dish line of
 the item by the ratio.
 """
 from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import text
@@ -95,6 +96,19 @@ def stretches(seq: list[tuple], since=None) -> list[dict]:
     return out
 
 
+def trading_day(at: datetime) -> date:
+    """The business day a moment belongs to: IST, with the day rolling over at 5 am."""
+    return at.astimezone(timezone(timedelta(minutes=30))).date()
+
+
+def without_batch_days(wins: list[dict], batch_days: set) -> list[dict]:
+    """Drop stretches that touch a gravy cooking day. When a count was taken the same day,
+    the automatic batch issue is skipped (the count already reflects it), so no batch row
+    marks the stretch and the batch's onion would be read as extra dish usage."""
+    return [w for w in wins
+            if not any(trading_day(w["from"]) <= d <= trading_day(w["to"]) for d in batch_days)]
+
+
 def _noted_total(note: str | None) -> tuple | None:
     """((ledger, day), total used) from `<ledger>:<day>:<qty>:<unit>`, else None."""
     parts = (note or "").split(":")[:4]
@@ -155,12 +169,23 @@ def _dish_lines(db: Session, ingredient_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _batch_evidence(db: Session) -> tuple[set, set]:
+    """(ingredient ids that go into the gravy batch, days a batch was cooked)."""
+    ids = set(db.execute(text("SELECT DISTINCT ingredient_id FROM ingredient_dish_map WHERE stock_from_batch")).scalars())
+    days = set(db.execute(text("SELECT batch_date FROM gravy_batches")).scalars())
+    return ids, days
+
+
 def suggestions(db: Session) -> dict:
     """{'scale': [...], 'check': [...]} for the Stock Log."""
     last = _last_calibrated(db)
+    batch_ids, batch_days = _batch_evidence(db)
     scale, check = [], []
     for (iid, name, unit), seq in _ledger(db).items():
-        v = decide(stretches(seq, last.get(iid)))
+        wins = stretches(seq, last.get(iid))
+        if iid in batch_ids:
+            wins = without_batch_days(wins, batch_days)
+        v = decide(wins)
         if not v:
             continue
         row = {"id": iid, "name": name, "unit": unit, **v}

@@ -112,5 +112,16 @@ class ChosenLinesTests(unittest.TestCase):
                 rc.chosen_lines(self.dishes, bad)
 
 
+class GravyBatchDayTests(unittest.TestCase):
+    def test_stretch_touching_a_batch_day_is_dropped(self):
+        wins = rc.stretches(ledger((10, 2, 0, 6), (6, 2, 0, 2)))
+        kept = rc.without_batch_days(wins, {(T0 + timedelta(days=3)).date()})
+        self.assertEqual(kept, wins[:1])
+
+    def test_late_night_count_belongs_to_the_previous_day(self):
+        at = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)  # 01:30 IST on the 3rd
+        self.assertEqual(rc.trading_day(at).isoformat(), "2026-12-02")
+
+
 if __name__ == "__main__":
     unittest.main()
