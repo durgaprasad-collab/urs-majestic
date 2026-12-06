@@ -59,17 +59,18 @@
 
   {% if calibration.scale or calibration.check %}
   <div class="sl-card sl-cal">
-    <div class="sl-sechead"><h3>Recipe check · {{ calibration.scale|length }} to review</h3><p>Counts show these items are used more or less than the recipes say, steadily over several counts. Apply scales every dish that uses the item. Nothing changes until you press it.</p></div>
+    <div class="sl-sechead"><h3>Recipe check · {{ calibration.scale|length }} to review</h3><p>Counts show these items are used more or less than the recipes say, steadily over several counts. Review shows the usage before and after; nothing changes until you confirm. No dish can go beyond 1.5× its original grams, and a changed item rests 14 days.</p></div>
     {% for c in calibration.scale %}
     <div class="sl-cal-row" data-cal="{{ c.id }}">
       <div class="sl-cal-top">
         <div><b>{{ c.name }}</b> <span class="sl-cal-r {{ 'up' if c.ratio > 1 else 'dn' }}">{{ '%.2f'|format(c.ratio) }}×</span>
-          <small>used {{ num(c.real) }} {{ c.unit }} vs recipes {{ num(c.recipe) }} {{ c.unit }} over {{ c.stretches }} counts</small></div>
-        <button type="button" class="sl-btn sl-btn-p" data-cal-apply="{{ c.id }}">Apply to <span data-cal-n>{{ c.dishes|length }}</span> dish<span data-cal-es>{{ 'es' if c.dishes|length != 1 }}</span></button>
+          <small>used {{ num(c.real) }} {{ c.unit }} vs recipes {{ num(c.recipe) }} {{ c.unit }} over {{ c.stretches }} counts · dishes would be {{ '%.2f'|format(c.multiple) }}× their original grams</small></div>
+        <button type="button" class="sl-btn sl-btn-p" data-cal-apply="{{ c.id }}"><span>Review <span data-cal-n>{{ c.dishes|length }}</span> dish<span data-cal-es>{{ 'es' if c.dishes|length != 1 }}</span></span></button>
       </div>
       <details><summary>Choose dishes and grams</summary>
-        <ul class="sl-cal-dishes">{% for d in c.dishes %}<li><label><input type="checkbox" checked data-cal-line="{{ d.id }}"> <span>{{ d.name }}</span></label><span class="sl-cal-g">{{ num(d.grams) }} → <input type="text" inputmode="decimal" value="{{ num(d.new) }}" data-cal-g="{{ d.id }}" aria-label="New grams for {{ d.name }}"></span></li>{% endfor %}</ul>
+        <ul class="sl-cal-dishes">{% for d in c.dishes %}<li><label><input type="checkbox" checked data-cal-line="{{ d.id }}"> <span>{{ d.name }}</span></label><span class="sl-cal-g"><small>orig {{ num(d.original) }}</small> {{ num(d.grams) }} → <input type="text" inputmode="decimal" value="{{ num(d.new) }}" data-cal-g="{{ d.id }}" aria-label="New grams for {{ d.name }}"></span></li>{% endfor %}</ul>
       </details>
+      <div class="sl-cal-pv" data-cal-pv hidden></div>
     </div>
     {% endfor %}
     {% if calibration.check %}
@@ -254,5 +255,5 @@
   q.addEventListener('input', run); k.addEventListener('change', run);
 })();
 </script>
-<script src="/static/stock_log.js?v=7" defer></script>
+<script src="/static/stock_log.js?v=8" defer></script>
 {% endblock %}

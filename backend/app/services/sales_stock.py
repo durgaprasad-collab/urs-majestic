@@ -17,7 +17,7 @@ from app.core.config import settings
 
 
 _MAP_SQL = text("""
-    SELECT m.menu_item_id, m.ingredient_id, m.intensity, m.grams_override, m.portion_override_g,
+    SELECT m.id AS map_id, m.menu_item_id, m.ingredient_id, m.intensity, m.grams_override, m.portion_override_g,
            i.unit::text AS ingredient_unit, i.pack_size_g, i.category, i.cost_role::text,
            i.portion_light_g, i.portion_medium_g, i.portion_heavy_g,
            COALESCE(v.unit::text, i.unit::text) AS stock_unit
@@ -85,8 +85,9 @@ def _to_stock_unit(amount: Decimal, ingredient_unit: str, stock_unit: str, pack_
     return base_qty * factor if factor is not None else None
 
 
-def calculate_ingredient_usage(db, sales) -> tuple[dict, set[str]]:
-    """Return {(sale_date, ingredient_id): (qty, unit)} from recipe inputs."""
+def calculate_ingredient_usage(db, sales, grams: dict | None = None) -> tuple[dict, set[str]]:
+    """Return {(sale_date, ingredient_id): (qty, unit)} from recipe inputs.
+    `grams` ({dish map id: grams}) tries other portions without saving them."""
     menu_ids = {r["name"]: r["id"] for r in db.execute(_MENU_SQL).mappings()}
     maps = defaultdict(list)
     for row in db.execute(_MAP_SQL).mappings():
@@ -120,7 +121,9 @@ def calculate_ingredient_usage(db, sales) -> tuple[dict, set[str]]:
                 # globally amortised spice bucket are not per-dish deductions.
                 if mapping["cost_role"] != "recipe" or mapping["category"] == "Spices":
                     continue
-                portion = _portion(mapping)
+                portion = (grams or {}).get(mapping.get("map_id"))
+                if portion is None:
+                    portion = _portion(mapping)
                 if portion is None:
                     unresolved.add(f"{sale.item_name} -> ingredient #{mapping['ingredient_id']}")
                     continue

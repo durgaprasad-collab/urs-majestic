@@ -15,6 +15,8 @@ from decimal import Decimal
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.clock import business_today, business_tz
+from app.services.sales_stock import DELIVERY_STOCK_FROM, Sale, calculate_ingredient_usage, channel_sales
 from app.web.audit import log_change, resync_derived_costs
 
 LOOKBACK_DAYS = 45
@@ -23,6 +25,8 @@ OFF_BY = (0.8, 1.25)      # inside this the recipes are close enough
 SANE = (0.5, 2.5)         # outside this grams are not the problem: a missing mapping or batch
 LEAN = 0.6                # share of stretches that must lean the same way
 BATCH = "recipe_calibration"
+LIMIT = 1.5               # a dish may not be pushed beyond this many times (or below 1/this of) its original grams
+COOLDOWN_DAYS = 14        # after a change, this long before the same item is suggested again
 
 _USAGE = ("petpooja_usage", "zomato_usage", "swiggy_usage", "pace_usage")
 
@@ -159,6 +163,30 @@ def _last_calibrated(db: Session) -> dict:
         "WHERE batch = :b AND target_table = 'ingredients' GROUP BY target_id"), {"b": BATCH})}
 
 
+def beyond_limit(original: float, current: float, new: float) -> bool:
+    """True when the change leaves a dish outside the limit AND moves it further from its
+    original. Moving back towards the original is always allowed."""
+    if original <= 0:
+        return False
+    if new > original * LIMIT + 0.01:
+        return new > current + 0.005
+    if new < original / LIMIT - 0.01:
+        return new < current - 0.005
+    return False
+
+
+def cooling_down(last, now) -> bool:
+    return last is not None and now - last < timedelta(days=COOLDOWN_DAYS)
+
+
+def _originals(db: Session) -> dict[int, float]:
+    """Grams each dish line had before its first calibration."""
+    return {r[0]: float(r[1]) for r in db.execute(text("""
+        SELECT DISTINCT ON (target_id) target_id, old_value FROM cost_base_repair_log
+         WHERE batch = :b AND target_table = 'ingredient_dish_map' AND field = 'grams_override' AND old_value IS NOT NULL
+         ORDER BY target_id, repaired_at, id"""), {"b": BATCH})}
+
+
 def _dish_lines(db: Session, ingredient_id: int) -> list[dict]:
     rows = db.execute(text("""
         SELECT m.id, m.menu_item_id, mi.name, coalesce(m.grams_override, m.portion_override_g)::float AS grams
@@ -166,7 +194,8 @@ def _dish_lines(db: Session, ingredient_id: int) -> list[dict]:
          WHERE m.ingredient_id = :i AND mi.is_active AND NOT coalesce(m.stock_from_batch, false)
            AND coalesce(m.grams_override, m.portion_override_g) > 0
          ORDER BY mi.name"""), {"i": ingredient_id}).mappings().all()
-    return [dict(r) for r in rows]
+    originals = _originals(db)
+    return [{**r, "original": originals.get(r["id"], r["grams"])} for r in rows]
 
 
 def _batch_evidence(db: Session) -> tuple[set, set]:
@@ -181,7 +210,10 @@ def suggestions(db: Session) -> dict:
     last = _last_calibrated(db)
     batch_ids, batch_days = _batch_evidence(db)
     scale, check = [], []
+    now = datetime.now(timezone.utc)
     for (iid, name, unit), seq in _ledger(db).items():
+        if cooling_down(last.get(iid), now):
+            continue
         wins = stretches(seq, last.get(iid))
         if iid in batch_ids:
             wins = without_batch_days(wins, batch_days)
@@ -195,6 +227,7 @@ def suggestions(db: Session) -> dict:
             row["dishes"] = [{**d, "new": round(min(d["grams"] * ratio, 5000), 2)} for d in _dish_lines(db, iid)]
             if not row["dishes"]:
                 continue
+            row["multiple"] = sum(d["new"] for d in row["dishes"]) / sum(d["original"] for d in row["dishes"])
             scale.append(row)
         else:
             check.append(row)
@@ -226,6 +259,102 @@ def chosen_lines(dishes: list[dict], picked: list[dict] | None) -> list[dict]:
     return out
 
 
+def counted_use(seq: list[tuple], start) -> dict | None:
+    """What the counts say was used between the first and last real count on or after
+    business day `start`: opening + in - out +/- logged adjustments (gravy batch,
+    catering, corrections) - closing."""
+    def day(at):
+        return (at.astimezone(business_tz()) - timedelta(hours=5)).date()
+    counts = [n for n, r in enumerate(seq) if r[2] == "count" and day(r[1]) >= start]
+    if len(counts) < 2:
+        return None
+    a, z = counts[0], counts[-1]
+    moved = sum(seq[n][0] - seq[n - 1][0] for n in range(a + 1, z) if seq[n][2] in ("in", "out", "sys"))
+    return {"from": day(seq[a][1]), "to": day(seq[z][1]), "real": seq[a][0] + moved - seq[z][0]}
+
+
+def preview(db: Session, ingredient_id: int, picked: list[dict] | None = None) -> dict:
+    """What the change would do, before anything is saved: the item's use over the lookback
+    window at today's grams and at the new grams, against what the counts show."""
+    found = next((s for s in suggestions(db)["scale"] if s["id"] == ingredient_id), None)
+    if not found:
+        raise ValueError("That item is no longer suggested; reload the page")
+    lines = chosen_lines(found["dishes"], picked)
+    new = {d["id"]: Decimal(str(d["new"])) for d in lines}
+    today = business_today()
+    start = today - timedelta(days=LOOKBACK_DAYS)
+    sales = [Sale(r.item_name, r.qty, r.sale_date) for r in db.execute(text(
+        "SELECT item_name, sale_date, sum(qty) AS qty FROM item_sales WHERE sale_date >= :d GROUP BY 1, 2"), {"d": start})]
+    days = [start + timedelta(days=n) for n in range(LOOKBACK_DAYS + 1)]
+    for channel in ("zomato", "swiggy"):
+        sales += channel_sales(db, channel, [d for d in days if d >= DELIVERY_STOCK_FROM])
+
+    def by_day(grams):
+        usage, _ = calculate_ingredient_usage(db, sales, grams)
+        return {d: float(q) for (d, i), (q, _u) in usage.items() if i == ingredient_id}
+
+    now_use, new_use = by_day(None), by_day(new)
+    seq = next((s for (iid, _n, unit), s in _ledger(db).items() if iid == ingredient_id and unit == found["unit"]), [])
+    counted = counted_use(seq, start)
+    if counted:
+        between = lambda u: sum(q for d, q in u.items() if counted["from"] < d <= counted["to"])
+        counted = {"from": f"{counted['from']:%d %b}", "to": f"{counted['to']:%d %b}", "real": counted["real"],
+                   "now": between(now_use), "after": between(new_use)}
+    dishes = [{"name": d["name"], "original": d["original"], "grams": d["grams"], "new": d["new"],
+               "blocked": beyond_limit(d["original"], d["grams"], d["new"])} for d in lines]
+    return {"name": found["name"], "unit": found["unit"], "days": len(days), "from": f"{start:%d %b}", "to": f"{today:%d %b}",
+            "now": sum(now_use.values()), "after": sum(new_use.values()), "counted": counted,
+            "dishes": dishes, "blocked": [d["name"] for d in dishes if d["blocked"]], "limit": LIMIT}
+
+
+def counted_use(seq: list[tuple], start) -> dict | None:
+    """What the counts say was used between the first and last real count on or after
+    business day `start`: opening + in - out +/- logged adjustments (gravy batch,
+    catering, corrections) - closing."""
+    def day(at):
+        return (at.astimezone(business_tz()) - timedelta(hours=5)).date()
+    counts = [n for n, r in enumerate(seq) if r[2] == "count" and day(r[1]) >= start]
+    if len(counts) < 2:
+        return None
+    a, z = counts[0], counts[-1]
+    moved = sum(seq[n][0] - seq[n - 1][0] for n in range(a + 1, z) if seq[n][2] in ("in", "out", "sys"))
+    return {"from": day(seq[a][1]), "to": day(seq[z][1]), "real": seq[a][0] + moved - seq[z][0]}
+
+
+def preview(db: Session, ingredient_id: int, picked: list[dict] | None = None) -> dict:
+    """What the change would do, before anything is saved: the item's use over the lookback
+    window at today's grams and at the new grams, against what the counts show."""
+    found = next((s for s in suggestions(db)["scale"] if s["id"] == ingredient_id), None)
+    if not found:
+        raise ValueError("That item is no longer suggested; reload the page")
+    lines = chosen_lines(found["dishes"], picked)
+    new = {d["id"]: Decimal(str(d["new"])) for d in lines}
+    today = business_today()
+    start = today - timedelta(days=LOOKBACK_DAYS)
+    sales = [Sale(r.item_name, r.qty, r.sale_date) for r in db.execute(text(
+        "SELECT item_name, sale_date, sum(qty) AS qty FROM item_sales WHERE sale_date >= :d GROUP BY 1, 2"), {"d": start})]
+    days = [start + timedelta(days=n) for n in range(LOOKBACK_DAYS + 1)]
+    for channel in ("zomato", "swiggy"):
+        sales += channel_sales(db, channel, [d for d in days if d >= DELIVERY_STOCK_FROM])
+
+    def by_day(grams):
+        usage, _ = calculate_ingredient_usage(db, sales, grams)
+        return {d: float(q) for (d, i), (q, _u) in usage.items() if i == ingredient_id}
+
+    now_use, new_use = by_day(None), by_day(new)
+    seq = next((s for (iid, _n, unit), s in _ledger(db).items() if iid == ingredient_id and unit == found["unit"]), [])
+    counted = counted_use(seq, start)
+    if counted:
+        between = lambda u: sum(q for d, q in u.items() if counted["from"] < d <= counted["to"])
+        counted = {"from": f"{counted['from']:%d %b}", "to": f"{counted['to']:%d %b}", "real": counted["real"],
+                   "now": between(now_use), "after": between(new_use)}
+    dishes = [{"name": d["name"], "original": d["original"], "grams": d["grams"], "new": d["new"],
+               "blocked": beyond_limit(d["original"], d["grams"], d["new"])} for d in lines]
+    return {"name": found["name"], "unit": found["unit"], "days": len(days), "from": f"{start:%d %b}", "to": f"{today:%d %b}",
+            "now": sum(now_use.values()), "after": sum(new_use.values()), "counted": counted,
+            "dishes": dishes, "blocked": [d["name"] for d in dishes if d["blocked"]], "limit": LIMIT}
+
+
 def apply(db: Session, ingredient_id: int, user_id: int, picked: list[dict] | None = None) -> dict:
     """Change the item's dish lines: all of them at the suggested ratio, or only the picked ones at
     the grams typed. The suggestion is recomputed here, so a stale page cannot apply a ratio the
@@ -236,6 +365,12 @@ def apply(db: Session, ingredient_id: int, user_id: int, picked: list[dict] | No
     ratio = found["ratio"]
     lines = chosen_lines(found["dishes"], picked)
     left_out = len(found["dishes"]) - len(lines)
+    over = [d["name"] for d in lines if beyond_limit(d["original"], d["grams"], d["new"])]
+    if over:
+        raise ValueError(f"Too far from the original grams (limit {LIMIT}x): {', '.join(over)}")
+    over = [d["name"] for d in lines if beyond_limit(d["original"], d["grams"], d["new"])]
+    if over:
+        raise ValueError(f"Too far from the original grams (limit {LIMIT}x): {', '.join(over)}")
     reason = f"Calibrated from {found['stretches']} counts: really used {found['real']:.3g} vs recipes {found['recipe']:.3g} {found['unit']} (x{ratio})"
     if left_out:
         reason += f"; {left_out} dish{'es' if left_out != 1 else ''} left unchanged"

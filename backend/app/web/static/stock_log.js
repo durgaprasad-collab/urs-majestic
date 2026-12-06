@@ -236,16 +236,66 @@
       .map((c) => ({ id: Number(c.dataset.calLine), grams: row.querySelector(`[data-cal-g="${c.dataset.calLine}"]`).value.trim().replace(',', '.') }));
     if (!lines.length) { window.alert('Tick at least one dish.'); return; }
     if (lines.some((l) => !(Number(l.grams) > 0))) { window.alert('Every ticked dish needs grams above 0.'); return; }
-    if (!window.confirm(`Change the grams of ${lines.length} dish${lines.length === 1 ? '' : 'es'} that use ${name}? This also recalculates dish costs.`)) return;
-    btn.disabled = true;
-    try {
-      const res = await fetch(`/stock-log/item/${btn.dataset.calApply}/calibrate`, {
+    const post = async (path) => {
+      const res = await fetch(`/stock-log/item/${btn.dataset.calApply}/${path}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lines }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || 'Not applied');
-      row.innerHTML = `<div class="sl-cal-top"><div><b>${name}</b> <small>Applied to ${body.dishes} dish${body.dishes === 1 ? '' : 'es'}${body.left_out ? `, ${body.left_out} left unchanged` : ''}. Costs recalculated.</small></div></div>`;
-    } catch (e) { window.alert(e.message); btn.disabled = false; }
+      return body;
+    };
+    btn.disabled = true;
+    try {
+      showPreview(row, await post('calibrate-preview'), async (ok) => {
+        ok.disabled = true;
+        try {
+          const done = await post('calibrate');
+          row.innerHTML = '<div class="sl-cal-top"><div><b></b> <small></small></div></div>';
+          row.querySelector('b').textContent = name;
+          row.querySelector('small').textContent = `Applied to ${done.dishes} dish${done.dishes === 1 ? '' : 'es'}${done.left_out ? `, ${done.left_out} left unchanged` : ''}. Costs recalculated.`;
+        } catch (e) { window.alert(e.message); ok.disabled = false; }
+      });
+    } catch (e) { window.alert(e.message); }
+    btn.disabled = false;
+  }));
+
+  // Usage before and after, with Confirm. Built with textContent: dish names are data.
+  function showPreview(row, p, confirm) {
+    const box = row.querySelector('[data-cal-pv]');
+    const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+    const qty = (v) => `${Number(v.toFixed(2))} ${p.unit}`;
+    const table = (title, cells) => {
+      const t = el('table', null, 'sl-cal-t');
+      t.append(el('caption', title));
+      cells.forEach(([k, v]) => { const tr = el('tr'); tr.append(el('th', k), el('td', v)); t.append(tr); });
+      return t;
+    };
+    box.replaceChildren(table(`Last ${p.days} days of sales (${p.from} – ${p.to})`,
+      [['Recipes now', qty(p.now)], ['After this change', qty(p.after)]]));
+    if (p.counted) {
+      box.append(table(`Between your counts (${p.counted.from} – ${p.counted.to})`,
+        [['Counts say used', qty(p.counted.real)], ['Recipes now', qty(p.counted.now)], ['After this change', qty(p.counted.after)]]));
+      box.append(el('small', 'Counted use includes waste, staff food and any gravy cooking or purchase that was not logged.'));
+    } else box.append(el('small', 'Not enough counts to compare.'));
+    if (p.blocked.length) box.append(el('p', `Cannot apply: beyond ${p.limit}× the original grams for ${p.blocked.join(', ')}. Lower the grams or untick them, then Review again.`, 'sl-cal-block'));
+    const actions = el('div', null, 'sl-cal-act');
+    const cancel = el('button', 'Cancel', 'sl-btn');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => { box.hidden = true; });
+    if (!p.blocked.length) {
+      const ok = el('button', `Confirm change to ${p.dishes.length} dish${p.dishes.length === 1 ? '' : 'es'}`, 'sl-btn sl-btn-p');
+      ok.type = 'button';
+      ok.addEventListener('click', () => confirm(ok));
+      actions.append(ok);
+    }
+    actions.append(cancel);
+    box.append(actions);
+    box.hidden = false;
+  }
+  // Any edit makes the shown preview stale.
+  document.querySelectorAll('[data-cal]').forEach((row) => row.addEventListener('input', () => {
+    const box = row.querySelector('[data-cal-pv]');
+    if (box) box.hidden = true;
   }));
   // Keep the button's count in step with the ticks.
   document.querySelectorAll('[data-cal]').forEach((row) => row.addEventListener('change', (e) => {

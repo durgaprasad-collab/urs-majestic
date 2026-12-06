@@ -296,6 +296,22 @@ async def save_home_count(ingredient_id: int, request: Request, db: Session = De
     return JSONResponse({"ok": True, "by": user.name, **result})
 
 
+@router.post("/stock-log/item/{ingredient_id}/calibrate-preview")
+async def calibrate_preview(ingredient_id: int, request: Request, db: Session = Depends(get_db)):
+    """Usage now vs after the change, shown before the owner confirms. Saves nothing."""
+    user, redir = require_user(request, db)
+    if redir:
+        return JSONResponse({"error": "Sign in again"}, status_code=401)
+    try:
+        body = await request.json()
+        picked = body.get("lines")
+        if picked is not None and not isinstance(picked, list):
+            raise ValueError("Bad request")
+        return JSONResponse(recipe_calibration.preview(db, ingredient_id, picked))
+    except (ValueError, AttributeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+
+
 @router.post("/stock-log/item/{ingredient_id}/calibrate")
 async def calibrate_recipes(ingredient_id: int, request: Request, db: Session = Depends(get_db)):
     """Apply the suggestion to this item's dish lines (owner presses Apply). JSON {"lines": [{id, grams}]}

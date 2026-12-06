@@ -123,5 +123,26 @@ class GravyBatchDayTests(unittest.TestCase):
         self.assertEqual(rc.trading_day(at).isoformat(), "2026-12-02")
 
 
+class GuardRailTests(unittest.TestCase):
+    def test_limit_blocks_moving_further_from_original(self):
+        self.assertTrue(rc.beyond_limit(40, 52, 71.8))
+        self.assertTrue(rc.beyond_limit(40, 40, 20))
+        self.assertFalse(rc.beyond_limit(40, 40, 60))
+
+    def test_moving_back_towards_original_is_allowed(self):
+        self.assertFalse(rc.beyond_limit(40, 162, 100))
+        self.assertFalse(rc.beyond_limit(40, 10, 20))
+
+    def test_item_rests_after_a_change(self):
+        self.assertTrue(rc.cooling_down(T0, T0 + timedelta(days=13)))
+        self.assertFalse(rc.cooling_down(T0, T0 + timedelta(days=14)))
+        self.assertFalse(rc.cooling_down(None, T0))
+
+    def test_counted_use_allows_for_purchases_and_moves(self):
+        seq = [(5.0, T0, "count"), (8.0, T0 + timedelta(days=1), "in"), (6.0, T0 + timedelta(days=2), "use"),
+               (2.0, T0 + timedelta(days=3), "count")]
+        self.assertEqual(rc.counted_use(seq, T0.date())["real"], 6.0)
+
+
 if __name__ == "__main__":
     unittest.main()
