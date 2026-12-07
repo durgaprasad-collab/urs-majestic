@@ -307,54 +307,6 @@ def preview(db: Session, ingredient_id: int, picked: list[dict] | None = None) -
             "dishes": dishes, "blocked": [d["name"] for d in dishes if d["blocked"]], "limit": LIMIT}
 
 
-def counted_use(seq: list[tuple], start) -> dict | None:
-    """What the counts say was used between the first and last real count on or after
-    business day `start`: opening + in - out +/- logged adjustments (gravy batch,
-    catering, corrections) - closing."""
-    def day(at):
-        return (at.astimezone(business_tz()) - timedelta(hours=5)).date()
-    counts = [n for n, r in enumerate(seq) if r[2] == "count" and day(r[1]) >= start]
-    if len(counts) < 2:
-        return None
-    a, z = counts[0], counts[-1]
-    moved = sum(seq[n][0] - seq[n - 1][0] for n in range(a + 1, z) if seq[n][2] in ("in", "out", "sys"))
-    return {"from": day(seq[a][1]), "to": day(seq[z][1]), "real": seq[a][0] + moved - seq[z][0]}
-
-
-def preview(db: Session, ingredient_id: int, picked: list[dict] | None = None) -> dict:
-    """What the change would do, before anything is saved: the item's use over the lookback
-    window at today's grams and at the new grams, against what the counts show."""
-    found = next((s for s in suggestions(db)["scale"] if s["id"] == ingredient_id), None)
-    if not found:
-        raise ValueError("That item is no longer suggested; reload the page")
-    lines = chosen_lines(found["dishes"], picked)
-    new = {d["id"]: Decimal(str(d["new"])) for d in lines}
-    today = business_today()
-    start = today - timedelta(days=LOOKBACK_DAYS)
-    sales = [Sale(r.item_name, r.qty, r.sale_date) for r in db.execute(text(
-        "SELECT item_name, sale_date, sum(qty) AS qty FROM item_sales WHERE sale_date >= :d GROUP BY 1, 2"), {"d": start})]
-    days = [start + timedelta(days=n) for n in range(LOOKBACK_DAYS + 1)]
-    for channel in ("zomato", "swiggy"):
-        sales += channel_sales(db, channel, [d for d in days if d >= DELIVERY_STOCK_FROM])
-
-    def by_day(grams):
-        usage, _ = calculate_ingredient_usage(db, sales, grams)
-        return {d: float(q) for (d, i), (q, _u) in usage.items() if i == ingredient_id}
-
-    now_use, new_use = by_day(None), by_day(new)
-    seq = next((s for (iid, _n, unit), s in _ledger(db).items() if iid == ingredient_id and unit == found["unit"]), [])
-    counted = counted_use(seq, start)
-    if counted:
-        between = lambda u: sum(q for d, q in u.items() if counted["from"] < d <= counted["to"])
-        counted = {"from": f"{counted['from']:%d %b}", "to": f"{counted['to']:%d %b}", "real": counted["real"],
-                   "now": between(now_use), "after": between(new_use)}
-    dishes = [{"name": d["name"], "original": d["original"], "grams": d["grams"], "new": d["new"],
-               "blocked": beyond_limit(d["original"], d["grams"], d["new"])} for d in lines]
-    return {"name": found["name"], "unit": found["unit"], "days": len(days), "from": f"{start:%d %b}", "to": f"{today:%d %b}",
-            "now": sum(now_use.values()), "after": sum(new_use.values()), "counted": counted,
-            "dishes": dishes, "blocked": [d["name"] for d in dishes if d["blocked"]], "limit": LIMIT}
-
-
 def apply(db: Session, ingredient_id: int, user_id: int, picked: list[dict] | None = None) -> dict:
     """Change the item's dish lines: all of them at the suggested ratio, or only the picked ones at
     the grams typed. The suggestion is recomputed here, so a stale page cannot apply a ratio the
